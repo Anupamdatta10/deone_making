@@ -1,0 +1,115 @@
+// ESP32-C3 wireless brushed-motor bench tester. Remove all propellers.
+#include <WiFi.h>
+#include <WebServer.h>
+#include <WebSocketsServer.h>
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include "motor_test_page.h"
+
+const int MOTOR_PINS[4] = {1, 10, 4, 3}; // FL, FR, RR, RL
+const char *AP_PASSWORD = "Neel@2006";
+const uint32_t COMMAND_TIMEOUT_MS = 500;
+
+WebServer web(80);
+WebSocketsServer ws(81);
+
+bool motorsRunning = false;
+uint32_t lastCommand = 0;
+
+void stopMotors() {
+  motorsRunning = false;
+  for (int i = 0; i < 4; i++) ledcWrite(MOTOR_PINS[i], 0);
+}
+
+bool parseDuty(char *&cursor, int &duty) {
+  char *end = nullptr;
+  errno = 0;
+  long value = strtol(cursor, &end, 10);
+  if (end == cursor || errno == ERANGE || value < 0 || value > 255) return false;
+  duty = static_cast<int>(value);
+  cursor = end;
+  return true;
+}
+
+bool parseRunCommand(char *command, int duties[4]) {
+  if (command[0] != 'R' || command[1] != ',') return false;
+  char *cursor = command + 2;
+  for (int i = 0; i < 4; i++) {
+    if (!parseDuty(cursor, duties[i])) return false;
+    if (i < 3 && *cursor++ != ',') return false;
+  }
+  return *cursor == '\0';
+}
+
+void onWs(uint8_t id, WStype_t type, uint8_t *data, size_t len) {
+  if (type == WStype_DISCONNECTED) {
+    stopMotors();
+    return;
+  }
+  if (type == WStype_CONNECTED) {
+    stopMotors();
+    ws.sendTXT(id, "STOPPED");
+    return;
+  }
+  if (type != WStype_TEXT) return;
+  if (len == 0 || len >= 32) {
+    stopMotors();
+    return;
+  }
+
+  char command[32];
+  memcpy(command, data, len);
+  command[len] = '\0';
+
+  if (strcmp(command, "S") == 0) {
+    stopMotors();
+    ws.sendTXT(id, "STOPPED");
+    return;
+  }
+
+  int duties[4];
+  if (!parseRunCommand(command, duties)) {
+    stopMotors();
+    ws.sendTXT(id, "ERR,invalid_command");
+    return;
+  }
+
+  for (int i = 0; i < 4; i++) ledcWrite(MOTOR_PINS[i], duties[i]);
+  motorsRunning = true;
+  lastCommand = millis();
+}
+
+void setup() {
+  Serial.begin(115200);
+  for (int i = 0; i < 4; i++) {
+    if (!ledcAttach(MOTOR_PINS[i], 20000, 8)) {
+      Serial.printf("PWM attach failed on GPIO %d\n", MOTOR_PINS[i]);
+      while (true) delay(1000);
+    }
+  }
+  stopMotors();
+
+  if (strcmp(AP_PASSWORD, "replace-with-a-unique-password") == 0) {
+    Serial.println("Set a unique AP_PASSWORD before operating the motor tester");
+    while (true) delay(1000);
+  }
+  if (!WiFi.softAP("NeelMotorTest", AP_PASSWORD)) {
+    Serial.println("Failed to start motor-test access point");
+    while (true) delay(1000);
+  }
+  WiFi.setSleep(false);
+  Serial.print("Motor test page: http://");
+  Serial.println(WiFi.softAPIP());
+
+  web.on("/", []() { web.send_P(200, "text/html", MOTOR_TEST_PAGE); });
+  web.begin();
+  ws.begin();
+  ws.onEvent(onWs);
+}
+
+void loop() {
+  ws.loop();
+  web.handleClient();
+  if (motorsRunning && millis() - lastCommand > COMMAND_TIMEOUT_MS) stopMotors();
+}
